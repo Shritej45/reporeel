@@ -1,4 +1,4 @@
-"""Memory-safe virtual-time Playwright + FFmpeg MP4 renderer for gitreel."""
+"""Memory-safe virtual-time Playwright + FFmpeg MP4 renderer with SFX & voiceover ducking."""
 
 from __future__ import annotations
 
@@ -8,15 +8,11 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from gitreel.audio import generate_soundtrack
 from gitreel.scanner import RepoData
-from gitreel.template import (
-    DURATION_SECONDS,
-    FPS,
-    ThemeName,
-    VideoFormat,
-    get_dimensions,
-    render_html,
-)
+from gitreel.template import StyleName, ThemeName, VideoFormat, get_dimensions, render_html
+from gitreel.timeline import DURATION_SECONDS, FPS, compute_key_tap_times
+from gitreel.voiceover import DEFAULT_VOICE, synthesize_voiceover
 
 
 class RenderError(RuntimeError):
@@ -48,9 +44,12 @@ def build_ffmpeg_command(
     output_path: Path,
     *,
     fps: int = FPS,
+    duration_seconds: int = DURATION_SECONDS,
+    audio_path: Path | None = None,
+    voice_path: Path | None = None,
 ) -> list[str]:
-    """Build the FFmpeg command for streaming PNG frames via stdin into H.264 MP4."""
-    return [
+    """Build the FFmpeg command for piping PNG frames and muxing ducked SFX + voiceover."""
+    cmd = [
         ffmpeg_bin,
         "-y",
         "-hide_banner",
@@ -64,20 +63,77 @@ def build_ffmpeg_command(
         str(fps),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-movflags",
-        "+faststart",
-        "-threads",
-        "2",
-        str(output_path),
     ]
+
+    if audio_path is not None and voice_path is not None:
+        filter_graph = (
+            "[1:a]aresample=44100,aformat=channel_layouts=stereo[sfx_in];"
+            f"[2:a]aresample=44100,aformat=channel_layouts=stereo,adelay=450:all=1,"
+            f"apad=whole_dur={duration_seconds},volume=1.08[vo_raw];"
+            "[vo_raw]asplit=2[vo_mix][vo_sc];"
+            "[sfx_in][vo_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=320:makeup=1[sfx_ducked];"
+            "[sfx_ducked][vo_mix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]"
+        )
+        cmd.extend(
+            [
+                "-i",
+                str(audio_path),
+                "-i",
+                str(voice_path),
+                "-filter_complex",
+                filter_graph,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+            ]
+        )
+    elif audio_path is not None:
+        cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
+    elif voice_path is not None:
+        filter_graph = (
+            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay=450:all=1,"
+            f"apad=whole_dur={duration_seconds},alimiter=limit=0.95[aout]"
+        )
+        cmd.extend(
+            [
+                "-i",
+                str(voice_path),
+                "-filter_complex",
+                filter_graph,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+            ]
+        )
+
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "medium",
+            "-crf",
+            "18",
+        ]
+    )
+
+    if audio_path is not None or voice_path is not None:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+
+    cmd.extend(
+        [
+            "-movflags",
+            "+faststart",
+            "-threads",
+            "2",
+            str(output_path),
+        ]
+    )
+    return cmd
 
 
 def render_video(
@@ -86,10 +142,18 @@ def render_video(
     *,
     fmt: VideoFormat = "16:9",
     theme: ThemeName = "dark",
+    style: StyleName = "github",
+    accent: str = "auto",
     dry_run: bool = False,
+    include_audio: bool = True,
+    include_voice: bool = True,
+    voice: str = DEFAULT_VOICE,
+    custom_script: str | None = None,
+    sfx_dir: str | Path | None = None,
     fps: int = FPS,
     duration_seconds: int = DURATION_SECONDS,
     on_progress: Callable[[int, int], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> Path:
     """Render a 30fps MP4 via Playwright virtual-time stepping or output HTML on `--dry-run`."""
     if fps <= 0:
@@ -97,7 +161,7 @@ def render_video(
     if duration_seconds <= 0:
         raise ValueError("duration_seconds must be positive.")
 
-    html_content = render_html(repo, fmt=fmt, theme=theme)
+    html_content = render_html(repo, fmt=fmt, theme=theme, style=style, accent=accent)
     output_path = Path(output)
 
     if dry_run:
@@ -121,6 +185,8 @@ def render_video(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     temp_html_path: Path | None = None
+    temp_wav_path: Path | None = None
+    temp_voice_path: Path | None = None
     ffmpeg_proc: subprocess.Popen[bytes] | None = None
 
     try:
@@ -134,7 +200,52 @@ def render_video(
             handle.write(html_content)
             temp_html_path = Path(handle.name)
 
-        ffmpeg_cmd = build_ffmpeg_command(ffmpeg_bin, output_path, fps=fps)
+        if include_voice:
+            with tempfile.NamedTemporaryFile(
+                suffix=".mp3",
+                prefix="gitreel_vo_",
+                delete=False,
+            ) as vo_handle:
+                candidate_voice_path = Path(vo_handle.name)
+
+            vo_result = synthesize_voiceover(
+                repo,
+                candidate_voice_path,
+                voice=voice,
+                custom_script=custom_script,
+                enabled=True,
+            )
+            if vo_result.warning and on_warning is not None:
+                on_warning(vo_result.warning)
+            temp_voice_path = vo_result.path
+            if temp_voice_path is None and candidate_voice_path.exists():
+                try:
+                    candidate_voice_path.unlink()
+                except OSError:
+                    pass
+
+        if include_audio:
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav",
+                prefix="gitreel_sfx_",
+                delete=False,
+            ) as wav_handle:
+                temp_wav_path = Path(wav_handle.name)
+            generate_soundtrack(
+                temp_wav_path,
+                duration_seconds=float(duration_seconds),
+                key_tap_times=compute_key_tap_times(repo.install_command),
+                sfx_dir=sfx_dir,
+            )
+
+        ffmpeg_cmd = build_ffmpeg_command(
+            ffmpeg_bin,
+            output_path,
+            fps=fps,
+            duration_seconds=duration_seconds,
+            audio_path=temp_wav_path,
+            voice_path=temp_voice_path,
+        )
         ffmpeg_proc = subprocess.Popen(
             ffmpeg_cmd,
             stdin=subprocess.PIPE,
@@ -215,8 +326,9 @@ def render_video(
             if ffmpeg_proc.poll() is None:
                 ffmpeg_proc.kill()
                 ffmpeg_proc.wait(timeout=10)
-        if temp_html_path is not None and temp_html_path.exists():
-            try:
-                temp_html_path.unlink()
-            except OSError:
-                pass
+        for tmp in (temp_html_path, temp_wav_path, temp_voice_path):
+            if tmp is not None and tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass

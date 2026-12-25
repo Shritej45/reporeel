@@ -1,15 +1,18 @@
-"""Repository metadata, README, and Git history scanner for gitreel."""
+"""Local Git and remote GitHub repository scanner for gitreel."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -18,10 +21,11 @@ else:  # pragma: no cover
 
 
 class RepoScanError(RuntimeError):
-    """Raised when a target path is missing or is not a valid Git repository."""
+    """Raised when a target path or GitHub repository cannot be scanned."""
 
 
 DiffLineKind = Literal["add", "del", "ctx", "hunk", "meta"]
+FileEntryKind = Literal["dir", "file"]
 
 
 @dataclass(frozen=True)
@@ -34,15 +38,24 @@ class DiffLine:
 
 @dataclass(frozen=True)
 class FeatureItem:
-    """Concise feature card extracted from README or repository metadata."""
+    """Concise, non-truncated feature card extracted from README or metadata."""
 
     title: str
     description: str
 
 
 @dataclass(frozen=True)
+class FileEntry:
+    """File or directory row shown in the GitHub file explorer."""
+
+    name: str
+    kind: FileEntryKind
+    highlighted: bool = False
+
+
+@dataclass(frozen=True)
 class CommitSummary:
-    """Latest commit metadata and a bounded unified diff snippet."""
+    """Latest meaningful commit metadata and a bounded unified diff snippet."""
 
     short_hash: str
     subject: str
@@ -57,7 +70,7 @@ class CommitSummary:
 
 @dataclass(frozen=True)
 class RepoData:
-    """Normalized repository snapshot consumed by the HTML/video template."""
+    """Normalized repository snapshot consumed by the Screen Studio template."""
 
     name: str
     tagline: str
@@ -66,8 +79,14 @@ class RepoData:
     commit: CommitSummary
     github_url: str
     cta: str
+    owner: str = ""
+    stars: int = 0
+    forks: int = 0
     language: str = ""
     version: str = ""
+    topics: tuple[str, ...] = ()
+    default_branch: str = "main"
+    file_tree: tuple[FileEntry, ...] = ()
 
 
 _LOCKFILE_NAMES = {
@@ -75,6 +94,7 @@ _LOCKFILE_NAMES = {
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lockb",
+    "bun.lock",
     "uv.lock",
     "poetry.lock",
     "cargo.lock",
@@ -82,13 +102,41 @@ _LOCKFILE_NAMES = {
     "composer.lock",
 }
 
+_BOILERPLATE_NAMES = {
+    "__init__.py",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".pre-commit-config.yaml",
+    "license",
+    "license.md",
+    "license.txt",
+    "changelog.md",
+    "contributing.md",
+    "code_of_conduct.md",
+}
+
+_IGNORED_TREE_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "target",
+}
+
 _SOURCE_EXTENSIONS = {
     ".py",
+    ".rs",
     ".ts",
     ".tsx",
     ".js",
     ".jsx",
-    ".rs",
     ".go",
     ".java",
     ".kt",
@@ -97,31 +145,38 @@ _SOURCE_EXTENSIONS = {
     ".cpp",
     ".c",
     ".h",
+    ".swift",
     ".sh",
     ".sql",
 }
 
 _INSTALL_PREFIXES = (
-    "pip install ",
-    "pip3 install ",
-    "pipx install ",
+    "curl ",
+    "irm ",
+    "iwr ",
     "uv tool install ",
     "uv pip install ",
     "uv add ",
-    "poetry add ",
+    "pipx install ",
+    "pip install ",
+    "pip3 install ",
+    "brew install ",
+    "cargo install ",
     "npm install ",
     "npm i ",
+    "npx ",
     "pnpm add ",
     "pnpm install ",
     "yarn add ",
     "bun add ",
     "bun install ",
-    "cargo install ",
-    "brew install ",
     "go install ",
-    "npx ",
+    "poetry add ",
+    "winget install ",
+    "scoop install ",
     "docker pull ",
     "docker run ",
+    "wget ",
     "git clone ",
 )
 
@@ -135,8 +190,44 @@ _README_CANDIDATES = (
     "README",
 )
 
-_MAX_DIFF_LINES = 10
-_MAX_DIFF_LINE_CHARS = 68
+_MAX_DIFF_LINES = 12
+_MAX_DIFF_LINE_CHARS = 74
+_GITHUB_API_BASE = "https://api.github.com"
+_USER_AGENT = "gitreel/0.1.0 (+https://github.com/shritej45/gitreel)"
+
+
+def parse_github_target(target: str | Path) -> tuple[str, str] | None:
+    """Parse a GitHub URL or `owner/repo` shorthand into `(owner, repo)`, or return None for local paths."""
+    raw = str(target).strip()
+    if not raw:
+        return None
+
+    url_match = re.match(
+        r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if url_match:
+        return url_match.group(1), url_match.group(2)
+
+    scp_match = re.match(
+        r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if scp_match:
+        return scp_match.group(1), scp_match.group(2)
+
+    # Treat `owner/repo` as remote only if it is not an existing local path.
+    if "/" in raw and "\\" not in raw and not raw.startswith((".", "~")):
+        shorthand = re.fullmatch(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", raw)
+        if shorthand and not Path(raw).exists():
+            owner, repo = shorthand.group(1), shorthand.group(2)
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            return owner, repo
+
+    return None
 
 
 def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -161,7 +252,6 @@ def _find_first_file(dirs: list[Path], candidates: tuple[str, ...]) -> Path | No
             candidate = base / name
             if candidate.is_file():
                 return candidate
-        # Case-insensitive fallback when filesystem is case-sensitive.
         try:
             entries = {p.name.lower(): p for p in base.iterdir() if p.is_file()}
         except OSError:
@@ -176,14 +266,10 @@ def _find_first_file(dirs: list[Path], candidates: tuple[str, ...]) -> Path | No
 def _clean_markdown_inline(text: str) -> str:
     """Convert inline markdown formatting into clean display text."""
     cleaned = text.strip()
-    # Strip markdown image links [![alt](img)](href) and standalone ![alt](img).
     cleaned = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", "", cleaned)
     cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", cleaned)
-    # Replace standard markdown links [label](url) -> label.
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-    # Strip HTML tags such as <img>, <a ...>, <code>, <br>.
     cleaned = re.sub(r"<[^>]+>", "", cleaned)
-    # Unwrap bold / inline code / italic markers while preserving inner underscores.
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
@@ -200,6 +286,29 @@ def _truncate_clean(text: str, limit: int) -> str:
     if not cut:
         cut = text[: limit - 1]
     return f"{cut}…"
+
+
+def _fit_complete_sentences(text: str, soft_limit: int = 165, hard_limit: int = 210) -> str:
+    """Keep complete sentences so feature descriptions never end mid-sentence."""
+    cleaned = text.strip()
+    if len(cleaned) <= soft_limit:
+        return cleaned
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    if not sentences:
+        return cleaned
+
+    acc = sentences[0]
+    for sentence in sentences[1:]:
+        candidate = f"{acc} {sentence}"
+        if len(candidate) <= soft_limit:
+            acc = candidate
+        else:
+            break
+
+    if len(acc) <= hard_limit:
+        return acc
+    return _truncate_clean(acc, hard_limit)
 
 
 def _normalize_repo_url(raw_url: str) -> str:
@@ -220,14 +329,17 @@ def _normalize_repo_url(raw_url: str) -> str:
     return ""
 
 
-def _read_pyproject(dirs: list[Path]) -> dict[str, str]:
-    """Extract name, description, version, url, and script from pyproject.toml."""
-    path = _find_first_file(dirs, ("pyproject.toml",))
-    if path is None:
-        return {}
+def _owner_from_github_url(url: str) -> str:
+    """Extract `owner` from `https://github.com/owner/repo` if present."""
+    match = re.match(r"^https?://(?:www\.)?github\.com/([^/]+)/[^/]+", url, flags=re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
+def _parse_pyproject_text(raw: str) -> dict[str, Any]:
+    """Parse `pyproject.toml` text into normalized metadata."""
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, tomllib.TOMLDecodeError):
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
         return {}
 
     project = data.get("project") if isinstance(data.get("project"), dict) else {}
@@ -248,25 +360,32 @@ def _read_pyproject(dirs: list[Path]) -> dict[str, str]:
                 repo_url = normalized
                 break
 
-    scripts = project.get("scripts") if isinstance(project.get("scripts"), dict) else {}
-    script_name = next((str(k) for k in scripts.keys() if k), "")
-
-    name = str(project.get("name") or poetry.get("name") or "").strip()
-    description = str(project.get("description") or poetry.get("description") or "").strip()
-    version = str(project.get("version") or poetry.get("version") or "").strip()
+    raw_keywords = project.get("keywords") or poetry.get("keywords") or []
+    topics = tuple(str(k).strip() for k in raw_keywords if isinstance(k, str) and k.strip())[:4]
 
     return {
-        "name": name,
-        "description": description,
-        "version": version,
+        "name": str(project.get("name") or poetry.get("name") or "").strip(),
+        "description": str(project.get("description") or poetry.get("description") or "").strip(),
+        "version": str(project.get("version") or poetry.get("version") or "").strip(),
         "url": repo_url,
-        "script": script_name,
+        "topics": topics,
         "language": "Python",
     }
 
 
-def _read_package_json(dirs: list[Path]) -> dict[str, str]:
-    """Extract name, description, version, url, and package manager from package.json."""
+def _read_pyproject(dirs: list[Path]) -> dict[str, Any]:
+    """Read `pyproject.toml` from candidate local directories."""
+    path = _find_first_file(dirs, ("pyproject.toml",))
+    if path is None:
+        return {}
+    try:
+        return _parse_pyproject_text(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {}
+
+
+def _read_package_json(dirs: list[Path]) -> dict[str, Any]:
+    """Extract name, description, version, url, keywords, and pkg manager from `package.json`."""
     path = _find_first_file(dirs, ("package.json",))
     if path is None:
         return {}
@@ -300,6 +419,8 @@ def _read_package_json(dirs: list[Path]) -> dict[str, str]:
         **(data.get("devDependencies") if isinstance(data.get("devDependencies"), dict) else {}),
     }
     has_ts = "typescript" in deps or (base_dir / "tsconfig.json").exists()
+    raw_keywords = data.get("keywords") if isinstance(data.get("keywords"), list) else []
+    topics = tuple(str(k).strip() for k in raw_keywords if isinstance(k, str) and k.strip())[:4]
 
     return {
         "name": str(data.get("name") or "").strip(),
@@ -307,12 +428,15 @@ def _read_package_json(dirs: list[Path]) -> dict[str, str]:
         "version": str(data.get("version") or "").strip(),
         "url": repo_url,
         "pkg_manager": pkg_manager,
+        "topics": topics,
         "language": "TypeScript" if has_ts else "JavaScript",
     }
 
 
-def _parse_readme_sections(markdown: str) -> tuple[str, list[tuple[str, list[str]]], list[tuple[str, str, list[str]]]]:
-    """Parse README markdown into (h1_title, sections, code_blocks) ignoring fenced `#` comments."""
+def _parse_readme_sections(
+    markdown: str,
+) -> tuple[str, list[tuple[str, list[str]]], list[tuple[str, str, list[str]]]]:
+    """Parse README markdown into `(h1_title, sections, code_blocks)` ignoring fenced `#` lines."""
     lines = markdown.splitlines()
     h1_title = ""
     sections: list[tuple[str, list[str]]] = []
@@ -372,12 +496,9 @@ def _is_badge_or_html_line(line: str) -> bool:
         return True
     if s.startswith("<") and s.endswith(">"):
         return True
-    # Line made entirely of markdown image/badge links
     without_badges = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", "", s)
     without_badges = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", without_badges).strip()
-    if not without_badges:
-        return True
-    return False
+    return not without_badges
 
 
 def _extract_tagline(
@@ -385,11 +506,9 @@ def _extract_tagline(
     h1_title: str,
     manifest_desc: str,
 ) -> str:
-    """Extract a crisp 1-line tagline from README lead copy or package manifest."""
+    """Extract a crisp tagline preferring README lead copy or manifest description."""
     for heading, body_lines in sections[:3]:
-        # Prefer the lead section right below the H1 (or preamble before any heading).
         if heading and h1_title and heading != h1_title:
-            # Stop if we crossed into a secondary section like Features / Install.
             if len(sections) > 1 and heading.lower() not in {"overview", "about", "introduction"}:
                 break
 
@@ -418,12 +537,10 @@ def _extract_tagline(
 
         if paragraph_parts:
             full_para = " ".join(paragraph_parts)
-            first_sentence = re.split(r"(?<=[.!?])\s+", full_para, maxsplit=1)[0]
-            candidate = first_sentence if len(full_para) > 130 else full_para
-            return _truncate_clean(candidate, 130)
+            return _fit_complete_sentences(full_para, soft_limit=140, hard_limit=175)
 
     if manifest_desc:
-        return _truncate_clean(_clean_markdown_inline(manifest_desc), 130)
+        return _fit_complete_sentences(_clean_markdown_inline(manifest_desc), soft_limit=140, hard_limit=175)
     return "Local-first developer project tracked with Git."
 
 
@@ -434,9 +551,8 @@ def _score_install_line(command: str, heading: str, lang: str) -> int:
 
     for idx, prefix in enumerate(_INSTALL_PREFIXES):
         if cmd_lower.startswith(prefix):
-            # Prefer package-manager installs over generic git clone.
-            score += 90 if "git clone" not in prefix else 50
-            score += max(0, 15 - idx // 2)
+            score += 90 if "git clone" not in prefix else 45
+            score += max(0, 18 - idx // 2)
             break
 
     if score == 0:
@@ -447,23 +563,26 @@ def _score_install_line(command: str, heading: str, lang: str) -> int:
         score += 40
     elif any(k in h_lower for k in ("usage", "cli", "run")):
         score += 15
-    if any(k in h_lower for k in ("develop", "contribut", "local dev", "test", "source")):
-        score -= 45
+    if any(k in h_lower for k in ("develop", "contribut", "local dev", "test", "source", "uninstall")):
+        score -= 55
 
-    if lang in {"", "bash", "sh", "shell", "zsh", "console", "powershell", "ps1"}:
-        score += 10
+    # Prefer Unix/cross-platform shell commands when both PowerShell and curl/pip exist.
+    if lang in {"", "bash", "sh", "shell", "zsh", "console"}:
+        score += 14
+    elif lang in {"powershell", "ps1"}:
+        score -= 5
     else:
         score -= 25
 
-    if len(command) > 90:
+    if len(command) > 95:
         score -= 15
     return score
 
 
 def _extract_install_command(
     code_blocks: list[tuple[str, str, list[str]]],
-    pyproject_meta: dict[str, str],
-    package_meta: dict[str, str],
+    pyproject_meta: dict[str, Any],
+    package_meta: dict[str, Any],
     repo_name: str,
     github_url: str,
 ) -> str:
@@ -485,12 +604,12 @@ def _extract_install_command(
                 best_cmd = line
 
     if best_cmd:
-        return _truncate_clean(best_cmd, 78)
+        return best_cmd if len(best_cmd) <= 84 else _truncate_clean(best_cmd, 84)
 
     if pyproject_meta.get("name"):
         return f"pip install {pyproject_meta['name']}"
     if package_meta.get("name"):
-        mgr = package_meta.get("pkg_manager", "npm")
+        mgr = str(package_meta.get("pkg_manager", "npm"))
         verb = "install" if mgr == "npm" else "add"
         return f"{mgr} {verb} {package_meta['name']}"
     if github_url:
@@ -499,43 +618,68 @@ def _extract_install_command(
 
 
 def _split_feature_bullet(text: str) -> FeatureItem:
-    """Convert a cleaned markdown bullet into a `FeatureItem(title, description)`."""
+    """Convert a cleaned markdown bullet into a non-truncated `FeatureItem`."""
     for sep in (" — ", " – ", " - ", ": "):
         if sep in text:
             left, right = text.split(sep, 1)
             left = left.strip(" .:-")
             right = right.strip()
-            if 2 <= len(left) <= 46 and right:
+            if 2 <= len(left) <= 52 and right:
                 return FeatureItem(
-                    title=_truncate_clean(left, 44),
-                    description=_truncate_clean(right, 92),
+                    title=left,
+                    description=_fit_complete_sentences(right, soft_limit=175, hard_limit=230),
                 )
     return FeatureItem(
-        title=_truncate_clean(text, 46),
+        title=_fit_complete_sentences(text, soft_limit=175, hard_limit=230),
         description="",
     )
 
 
 def _collect_bullets(body_lines: list[str]) -> list[str]:
-    """Extract top-level bullet items from markdown section lines."""
+    """Extract top-level bullet items (including wrapped continuation lines) from markdown."""
     bullets: list[str] = []
+    current_parts: list[str] = []
     in_fence = False
+
+    def _flush() -> None:
+        if not current_parts:
+            return
+        raw_item = " ".join(current_parts).strip()
+        current_parts.clear()
+        if re.fullmatch(r"\[[^\]]+\]\(#[^)]+\)", raw_item):
+            return
+        cleaned = _clean_markdown_inline(raw_item)
+        if len(cleaned) >= 4:
+            bullets.append(cleaned)
+
     for line in body_lines:
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
+            _flush()
             in_fence = not in_fence
             continue
         if in_fence:
             continue
-        # Only top-level bullets (0-1 leading spaces) to keep cards crisp.
+
         if re.match(r"^\s{0,1}(?:[-*+]|\d+\.)\s+", line):
+            _flush()
             raw_item = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line).strip()
-            # Skip table-of-contents style link bullets like "- [Install](#install)".
-            if re.fullmatch(r"\[[^\]]+\]\(#[^)]+\)", raw_item):
-                continue
-            cleaned = _clean_markdown_inline(raw_item)
-            if len(cleaned) >= 4:
-                bullets.append(cleaned)
+            if raw_item:
+                current_parts.append(raw_item)
+            continue
+
+        if current_parts:
+            if not stripped:
+                _flush()
+            elif re.match(r"^\s{2,}(?:[-*+]|\d+\.)\s+", line):
+                # Nested sub-bullet ends the parent line without polluting the summary card.
+                _flush()
+            elif re.match(r"^\s{2,}\S", line):
+                current_parts.append(stripped)
+            else:
+                _flush()
+
+    _flush()
     return bullets
 
 
@@ -553,7 +697,16 @@ def _extract_features(
         ("capabilit", 75),
         ("what it does", 70),
     )
-    skip_headings = {"table of contents", "toc", "license", "changelog", "contributing", "contributors"}
+    skip_headings = {
+        "table of contents",
+        "toc",
+        "license",
+        "changelog",
+        "contributing",
+        "contributors",
+        "acknowledgements",
+        "acknowledgments",
+    }
 
     best_bullets: list[str] = []
     best_rank = -1
@@ -571,7 +724,6 @@ def _extract_features(
             if pattern in h_lower:
                 rank = weight
                 break
-        # Prefer sections with at least 3 bullets over isolated 1-bullet lists.
         if len(bullets) >= 3:
             rank += 20
 
@@ -582,7 +734,6 @@ def _extract_features(
     if best_bullets:
         return tuple(_split_feature_bullet(b) for b in best_bullets[:4])
 
-    # Fallback cards when README has no bulleted features.
     lang_label = language or "Git-tracked"
     return (
         FeatureItem(
@@ -591,11 +742,11 @@ def _extract_features(
         ),
         FeatureItem(
             title="Fast Local Setup",
-            description=f"Get started quickly with `{install_command}`.",
+            description=f"Install and run quickly with {install_command}.",
         ),
         FeatureItem(
             title="Versioned Workflow",
-            description="Every commit and diff tracked deterministically in Git.",
+            description="Every commit and diff stays cleanly tracked in Git.",
         ),
     )
 
@@ -609,7 +760,7 @@ def _format_diff_text(text: str) -> str:
 
 
 def _parse_shortstat(stat_output: str) -> tuple[int, int, int]:
-    """Parse `git diff --shortstat` output into (files, insertions, deletions)."""
+    """Parse `git diff --shortstat` output into `(files, insertions, deletions)`."""
     files = insertions = deletions = 0
     m_files = re.search(r"(\d+)\s+files?\s+changed", stat_output)
     m_ins = re.search(r"(\d+)\s+insertions?\(\+\)", stat_output)
@@ -623,21 +774,61 @@ def _parse_shortstat(stat_output: str) -> tuple[int, int, int]:
     return files, insertions, deletions
 
 
+def _is_boilerplate_file(file_path: str) -> bool:
+    """Return True for boilerplate, lockfiles, and CI metadata files."""
+    normalized = file_path.replace("\\", "/").lower()
+    name = Path(normalized).name
+    if name in _LOCKFILE_NAMES or name in _BOILERPLATE_NAMES:
+        return True
+    if normalized.startswith(".github/"):
+        return True
+    return False
+
+
 def _diff_file_priority(file_path: str) -> int:
-    """Rank changed files so code diffs win over lockfiles or binary metadata."""
+    """Rank changed files so meaningful source code wins over boilerplate or lockfiles."""
     name = Path(file_path).name.lower()
     if name in _LOCKFILE_NAMES:
-        return -100
+        return -150
+    if _is_boilerplate_file(file_path):
+        return -60
     ext = Path(file_path).suffix.lower()
     if ext in _SOURCE_EXTENSIONS:
-        return 100
+        return 120
     if ext in {".md", ".toml", ".yaml", ".yml", ".json"}:
-        return 40
+        return 35
     return 10
 
 
+def _parse_patch_lines(patch_lines: list[str]) -> tuple[bool, list[DiffLine]]:
+    """Parse unified hunk lines into bounded `DiffLine` items."""
+    parsed: list[DiffLine] = []
+    has_changes = False
+    in_hunk = False
+
+    for line in patch_lines:
+        if line.startswith("@@"):
+            in_hunk = True
+            parsed.append(DiffLine(kind="hunk", text=_format_diff_text(line)))
+        elif not in_hunk:
+            continue
+        elif line.startswith("+") and not line.startswith("+++"):
+            has_changes = True
+            parsed.append(DiffLine(kind="add", text=_format_diff_text(line)))
+        elif line.startswith("-") and not line.startswith("---"):
+            has_changes = True
+            parsed.append(DiffLine(kind="del", text=_format_diff_text(line)))
+        elif line.startswith(" "):
+            parsed.append(DiffLine(kind="ctx", text=_format_diff_text(line)))
+
+        if len(parsed) >= _MAX_DIFF_LINES:
+            break
+
+    return has_changes, parsed
+
+
 def _extract_diff_snippet(raw_diff: str) -> tuple[str, tuple[DiffLine, ...]]:
-    """Select the most informative file diff chunk and extract up to 10 lines."""
+    """Select the most informative file diff chunk and extract up to 12 lines."""
     chunks = re.split(r"(?m)^diff --git ", raw_diff)
     candidates: list[tuple[int, str, list[DiffLine]]] = []
 
@@ -652,28 +843,7 @@ def _extract_diff_snippet(raw_diff: str) -> tuple[str, tuple[DiffLine, ...]]:
         if any("Binary files " in line for line in lines[:6]):
             continue
 
-        parsed: list[DiffLine] = []
-        in_hunk = False
-        has_changes = False
-        for line in lines[1:]:
-            if line.startswith("@@"):
-                in_hunk = True
-                parsed.append(DiffLine(kind="hunk", text=_format_diff_text(line)))
-                continue
-            if not in_hunk:
-                continue
-            if line.startswith("+") and not line.startswith("+++"):
-                has_changes = True
-                parsed.append(DiffLine(kind="add", text=_format_diff_text(line)))
-            elif line.startswith("-") and not line.startswith("---"):
-                has_changes = True
-                parsed.append(DiffLine(kind="del", text=_format_diff_text(line)))
-            elif line.startswith(" "):
-                parsed.append(DiffLine(kind="ctx", text=_format_diff_text(line)))
-
-            if len(parsed) >= _MAX_DIFF_LINES:
-                break
-
+        has_changes, parsed = _parse_patch_lines(lines[1:])
         if has_changes and parsed:
             candidates.append((_diff_file_priority(file_name), file_name, parsed))
 
@@ -704,8 +874,6 @@ def _preview_uncommitted_repo(repo_root: Path) -> CommitSummary:
 
     def _preview_rank(path: Path) -> tuple[int, int]:
         prio = _diff_file_priority(str(path))
-        if path.name == "__init__.py":
-            prio -= 20
         try:
             size = path.stat().st_size
         except OSError:
@@ -723,8 +891,8 @@ def _preview_uncommitted_repo(repo_root: Path) -> CommitSummary:
             content_lines = chosen.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             content_lines = []
-        diff_lines.append(DiffLine(kind="hunk", text=f"@@ -0,0 +1,{min(len(content_lines), 8)} @@"))
-        for line in content_lines[:8]:
+        diff_lines.append(DiffLine(kind="hunk", text=f"@@ -0,0 +1,{min(len(content_lines), 10)} @@"))
+        for line in content_lines[:10]:
             diff_lines.append(DiffLine(kind="add", text=_format_diff_text(f"+{line}")))
         insertions = len(content_lines)
     else:
@@ -745,26 +913,24 @@ def _preview_uncommitted_repo(repo_root: Path) -> CommitSummary:
     )
 
 
-def _extract_commit_summary(repo_root: Path) -> CommitSummary:
-    """Read latest commit metadata and diff summary via `git log` and `git diff`."""
-    head_check = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
-    if head_check.returncode != 0:
-        return _preview_uncommitted_repo(repo_root)
-
-    log_proc = _run_git(repo_root, ["log", "-1", "--format=%h%x1f%s%x1f%an%x1f%cr"])
+def _read_local_commit(repo_root: Path, rev: str) -> CommitSummary | None:
+    """Read commit metadata and diff snippet for a specific Git revision."""
+    log_proc = _run_git(repo_root, ["log", "-1", "--format=%h%x1f%s%x1f%an%x1f%cr", rev])
+    if log_proc.returncode != 0:
+        return None
     parts = log_proc.stdout.strip("\r\n").split("\x1f")
     short_hash = parts[0] if len(parts) > 0 and parts[0] else "HEAD"
     subject = _truncate_clean(parts[1], 72) if len(parts) > 1 and parts[1] else "Latest commit"
     author = parts[2] if len(parts) > 2 and parts[2] else "Developer"
     relative_date = parts[3] if len(parts) > 3 and parts[3] else "recently"
 
-    parent_check = _run_git(repo_root, ["rev-parse", "--verify", "HEAD~1"])
+    parent_check = _run_git(repo_root, ["rev-parse", "--verify", f"{rev}~1"])
     if parent_check.returncode == 0:
-        stat_proc = _run_git(repo_root, ["diff", "--shortstat", "HEAD~1", "HEAD"])
-        diff_proc = _run_git(repo_root, ["diff", "--unified=2", "--no-color", "HEAD~1", "HEAD"])
+        stat_proc = _run_git(repo_root, ["diff", "--shortstat", f"{rev}~1", rev])
+        diff_proc = _run_git(repo_root, ["diff", "--unified=2", "--no-color", f"{rev}~1", rev])
     else:
-        stat_proc = _run_git(repo_root, ["show", "--shortstat", "--format=", "HEAD"])
-        diff_proc = _run_git(repo_root, ["show", "--unified=2", "--no-color", "--format=", "HEAD"])
+        stat_proc = _run_git(repo_root, ["show", "--shortstat", "--format=", rev])
+        diff_proc = _run_git(repo_root, ["show", "--unified=2", "--no-color", "--format=", rev])
 
     files_changed, insertions, deletions = _parse_shortstat(stat_proc.stdout)
     diff_file, diff_lines = _extract_diff_snippet(diff_proc.stdout)
@@ -791,6 +957,28 @@ def _extract_commit_summary(repo_root: Path) -> CommitSummary:
     )
 
 
+def _extract_commit_summary(repo_root: Path) -> CommitSummary:
+    """Pick the latest meaningful commit and non-boilerplate file diff via Git CLI."""
+    head_check = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
+    if head_check.returncode != 0:
+        return _preview_uncommitted_repo(repo_root)
+
+    revs_proc = _run_git(repo_root, ["log", "-n", "5", "--format=%H"])
+    revs = [line.strip() for line in revs_proc.stdout.splitlines() if line.strip()] or ["HEAD"]
+
+    fallback: CommitSummary | None = None
+    for rev in revs:
+        summary = _read_local_commit(repo_root, rev)
+        if summary is None:
+            continue
+        if fallback is None:
+            fallback = summary
+        if summary.diff_file and not _is_boilerplate_file(summary.diff_file):
+            return summary
+
+    return fallback or _preview_uncommitted_repo(repo_root)
+
+
 def _extract_remote_url(repo_root: Path) -> str:
     """Resolve `origin` (or first configured remote) into a clean HTTPS URL."""
     origin_proc = _run_git(repo_root, ["remote", "get-url", "origin"])
@@ -807,9 +995,41 @@ def _extract_remote_url(repo_root: Path) -> str:
     return ""
 
 
-def scan_repository(path: str | Path = ".") -> RepoData:
-    """Scan a local Git repository and return normalized `RepoData` for rendering."""
-    target_path = Path(path).resolve()
+def _build_file_tree(raw_entries: list[tuple[str, FileEntryKind]], diff_file: str) -> tuple[FileEntry, ...]:
+    """Assemble sorted GitHub file explorer rows, ensuring `diff_file` is clickable."""
+    dirs = sorted((e for e in raw_entries if e[1] == "dir"), key=lambda x: x[0].lower())
+    files = sorted((e for e in raw_entries if e[1] == "file"), key=lambda x: x[0].lower())
+    combined = [*dirs[:4], *files[:5]]
+
+    names_present = {name for name, _ in combined}
+    if diff_file and diff_file != "workspace" and diff_file not in names_present:
+        combined.insert(min(len(dirs[:4]), len(combined)), (diff_file, "file"))
+
+    rows: list[FileEntry] = []
+    highlighted_set = False
+    for name, kind in combined[:8]:
+        is_hl = bool(diff_file and name == diff_file)
+        if is_hl:
+            highlighted_set = True
+        rows.append(FileEntry(name=name, kind=kind, highlighted=is_hl))
+
+    if not highlighted_set and rows:
+        # Highlight the first file entry if no exact match existed.
+        for idx, entry in enumerate(rows):
+            if entry.kind == "file":
+                rows[idx] = FileEntry(name=entry.name, kind=entry.kind, highlighted=True)
+                highlighted_set = True
+                break
+        if not highlighted_set:
+            first = rows[0]
+            rows[0] = FileEntry(name=first.name, kind=first.kind, highlighted=True)
+
+    return tuple(rows)
+
+
+def _scan_local_repository(path: Path) -> RepoData:
+    """Scan a local Git repository and return normalized `RepoData`."""
+    target_path = path.resolve()
     if not target_path.exists() or not target_path.is_dir():
         raise RepoScanError(f"Repository path does not exist or is not a directory: {target_path}")
 
@@ -828,18 +1048,24 @@ def scan_repository(path: str | Path = ".") -> RepoData:
     h1_title, sections, code_blocks = _parse_readme_sections(readme_text)
 
     remote_url = _extract_remote_url(repo_root)
-    github_url = remote_url or pyproject_meta.get("url") or package_meta.get("url") or ""
+    github_url = remote_url or str(pyproject_meta.get("url") or "") or str(package_meta.get("url") or "")
 
     remote_slug = github_url.rstrip("/").rsplit("/", 1)[-1] if github_url else ""
     repo_name = (
-        pyproject_meta.get("name")
-        or package_meta.get("name")
+        str(pyproject_meta.get("name") or "")
+        or str(package_meta.get("name") or "")
         or h1_title
         or remote_slug
         or repo_root.name
     )
 
-    manifest_desc = pyproject_meta.get("description") or package_meta.get("description") or ""
+    user_proc = _run_git(repo_root, ["config", "user.name"])
+    owner = _owner_from_github_url(github_url) or user_proc.stdout.strip() or "local"
+
+    branch_proc = _run_git(repo_root, ["symbolic-ref", "--short", "HEAD"])
+    default_branch = branch_proc.stdout.strip() or "main"
+
+    manifest_desc = str(pyproject_meta.get("description") or package_meta.get("description") or "")
     tagline = _extract_tagline(sections, h1_title, manifest_desc)
     install_command = _extract_install_command(
         code_blocks=code_blocks,
@@ -849,12 +1075,24 @@ def scan_repository(path: str | Path = ".") -> RepoData:
         github_url=github_url,
     )
 
-    language = pyproject_meta.get("language") or package_meta.get("language") or ""
-    version = pyproject_meta.get("version") or package_meta.get("version") or ""
+    language = str(pyproject_meta.get("language") or package_meta.get("language") or "")
+    version = str(pyproject_meta.get("version") or package_meta.get("version") or "")
+    topics = tuple(pyproject_meta.get("topics") or package_meta.get("topics") or ())
     features = _extract_features(sections, repo_name, language, install_command)
     commit = _extract_commit_summary(repo_root)
 
-    cta = f"Try {repo_name} locally today"
+    raw_tree: list[tuple[str, FileEntryKind]] = []
+    try:
+        for child in repo_root.iterdir():
+            if child.name in _IGNORED_TREE_DIRS:
+                continue
+            if child.is_dir():
+                raw_tree.append((child.name, "dir"))
+            elif child.is_file():
+                raw_tree.append((child.name, "file"))
+    except OSError:
+        pass
+    file_tree = _build_file_tree(raw_tree, commit.diff_file)
 
     return RepoData(
         name=repo_name,
@@ -863,7 +1101,264 @@ def scan_repository(path: str | Path = ".") -> RepoData:
         features=features,
         commit=commit,
         github_url=github_url,
-        cta=cta,
+        cta=f"Try {repo_name} locally today",
+        owner=owner,
+        stars=0,
+        forks=0,
         language=language,
         version=version,
+        topics=topics,
+        default_branch=default_branch,
+        file_tree=file_tree,
     )
+
+
+def _http_get(url: str, *, accept: str = "application/vnd.github+json") -> tuple[bytes, dict[str, str]]:
+    """Perform a public GitHub REST/raw GET request using stdlib `urllib`."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": accept,
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), headers
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RepoScanError(f"GitHub resource not found (404): {url}") from exc
+        if exc.code in (403, 429):
+            raise RepoScanError(
+                f"GitHub API rate limit or access restriction ({exc.code}) for {url}."
+            ) from exc
+        raise RepoScanError(f"GitHub API request failed ({exc.code}): {url}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RepoScanError(f"Network error contacting GitHub ({url}): {exc}") from exc
+
+
+def _http_get_json(url: str) -> Any:
+    """Fetch JSON from GitHub REST API."""
+    body, _ = _http_get(url, accept="application/vnd.github+json")
+    try:
+        return json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise RepoScanError(f"Invalid JSON returned from GitHub API ({url}): {exc}") from exc
+
+
+def _fetch_remote_readme(owner: str, repo: str) -> str:
+    """Fetch raw README markdown from GitHub REST API."""
+    url = f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/readme"
+    try:
+        body, headers = _http_get(url, accept="application/vnd.github.raw+json")
+    except RepoScanError:
+        return ""
+
+    content_type = headers.get("content-type", "")
+    text = body.decode("utf-8", errors="replace")
+    if "application/json" in content_type:
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and payload.get("encoding") == "base64":
+                return base64.b64decode(payload.get("content", "")).decode("utf-8", errors="replace")
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return text
+
+
+def _pick_remote_commit_diff(owner: str, repo: str) -> CommitSummary:
+    """Select the latest meaningful commit and non-boilerplate file diff via GitHub API."""
+    commits_list = _http_get_json(f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/commits?per_page=8")
+    if not isinstance(commits_list, list) or not commits_list:
+        return CommitSummary(
+            short_hash="HEAD",
+            subject="Repository snapshot",
+            author=owner,
+            relative_date="recently",
+            files_changed=0,
+            insertions=0,
+            deletions=0,
+            diff_file="README.md",
+            diff_lines=(DiffLine("meta", "No commits found"),),
+        )
+
+    fallback_summary: CommitSummary | None = None
+    inspected = 0
+
+    for item in commits_list:
+        if not isinstance(item, dict):
+            continue
+        parents = item.get("parents")
+        # Prefer regular commits over merge commits unless no regular commit exists.
+        if isinstance(parents, list) and len(parents) > 1 and inspected == 0 and len(commits_list) > 1:
+            continue
+        sha = str(item.get("sha") or "")
+        if not sha:
+            continue
+
+        inspected += 1
+        detail = _http_get_json(f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/commits/{sha}")
+        commit_obj = detail.get("commit") if isinstance(detail.get("commit"), dict) else {}
+        message = str(commit_obj.get("message") or "Latest commit").splitlines()[0].strip()
+        author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+        author = str(author_obj.get("name") or owner)
+        date_str = str(author_obj.get("date") or "")[:10] or "recently"
+
+        stats = detail.get("stats") if isinstance(detail.get("stats"), dict) else {}
+        insertions = int(stats.get("additions") or 0)
+        deletions = int(stats.get("deletions") or 0)
+        files = detail.get("files") if isinstance(detail.get("files"), list) else []
+
+        ranked_files: list[tuple[int, str, list[DiffLine]]] = []
+        for fobj in files:
+            if not isinstance(fobj, dict):
+                continue
+            fname = str(fobj.get("filename") or "")
+            patch = str(fobj.get("patch") or "")
+            if not fname or not patch:
+                continue
+            has_changes, parsed = _parse_patch_lines(patch.splitlines())
+            if has_changes and parsed:
+                ranked_files.append((_diff_file_priority(fname), fname, parsed))
+
+        ranked_files.sort(key=lambda entry: entry[0], reverse=True)
+        if ranked_files:
+            _, best_file, best_lines = ranked_files[0]
+            summary = CommitSummary(
+                short_hash=sha[:7],
+                subject=_truncate_clean(message, 72),
+                author=author,
+                relative_date=date_str,
+                files_changed=len(files),
+                insertions=insertions,
+                deletions=deletions,
+                diff_file=best_file,
+                diff_lines=tuple(best_lines),
+            )
+            if fallback_summary is None:
+                fallback_summary = summary
+            if not _is_boilerplate_file(best_file):
+                return summary
+        elif fallback_summary is None:
+            fallback_summary = CommitSummary(
+                short_hash=sha[:7],
+                subject=_truncate_clean(message, 72),
+                author=author,
+                relative_date=date_str,
+                files_changed=len(files),
+                insertions=insertions,
+                deletions=deletions,
+                diff_file=str(files[0].get("filename") if files and isinstance(files[0], dict) else "HEAD"),
+                diff_lines=(
+                    DiffLine("meta", f"{len(files)} file(s) changed, +{insertions} / -{deletions}"),
+                ),
+            )
+
+        if inspected >= 4:
+            break
+
+    assert fallback_summary is not None
+    return fallback_summary
+
+
+def scan_github_repository(owner: str, repo: str) -> RepoData:
+    """Fetch live metadata, tree, README, and latest meaningful diff from public GitHub API."""
+    repo_meta = _http_get_json(f"{_GITHUB_API_BASE}/repos/{owner}/{repo}")
+    if not isinstance(repo_meta, dict):
+        raise RepoScanError(f"Unexpected response for GitHub repository {owner}/{repo}")
+
+    name = str(repo_meta.get("name") or repo)
+    owner_login = str(
+        (repo_meta.get("owner") or {}).get("login")
+        if isinstance(repo_meta.get("owner"), dict)
+        else owner
+    )
+    description = str(repo_meta.get("description") or "").strip()
+    stars = int(repo_meta.get("stargazers_count") or 0)
+    forks = int(repo_meta.get("forks_count") or 0)
+    language = str(repo_meta.get("language") or "").strip()
+    default_branch = str(repo_meta.get("default_branch") or "main")
+    raw_topics = repo_meta.get("topics") if isinstance(repo_meta.get("topics"), list) else []
+    topics = tuple(str(t).strip() for t in raw_topics if isinstance(t, str) and t.strip())[:4]
+    github_url = str(repo_meta.get("html_url") or f"https://github.com/{owner_login}/{name}").rstrip("/")
+
+    contents = _http_get_json(
+        f"{_GITHUB_API_BASE}/repos/{owner_login}/{name}/contents?ref={default_branch}"
+    )
+    raw_tree: list[tuple[str, FileEntryKind]] = []
+    has_pyproject = False
+    has_package_json = False
+    if isinstance(contents, list):
+        for entry in contents:
+            if not isinstance(entry, dict):
+                continue
+            ename = str(entry.get("name") or "")
+            etype: FileEntryKind = "dir" if entry.get("type") == "dir" else "file"
+            if ename:
+                raw_tree.append((ename, etype))
+                if ename == "pyproject.toml":
+                    has_pyproject = True
+                elif ename == "package.json":
+                    has_package_json = True
+
+    readme_text = _fetch_remote_readme(owner_login, name)
+    h1_title, sections, code_blocks = _parse_readme_sections(readme_text)
+
+    pyproject_meta: dict[str, Any] = {}
+    if has_pyproject:
+        try:
+            raw_toml, _ = _http_get(
+                f"https://raw.githubusercontent.com/{owner_login}/{name}/{default_branch}/pyproject.toml",
+                accept="text/plain",
+            )
+            pyproject_meta = _parse_pyproject_text(raw_toml.decode("utf-8", errors="replace"))
+        except RepoScanError:
+            pyproject_meta = {}
+
+    package_meta: dict[str, Any] = {}
+    if has_package_json and not pyproject_meta:
+        package_meta = {"name": name, "pkg_manager": "npm"}
+
+    tagline = description or _extract_tagline(sections, h1_title, "")
+    tagline = _fit_complete_sentences(_clean_markdown_inline(tagline), soft_limit=140, hard_limit=175)
+
+    install_command = _extract_install_command(
+        code_blocks=code_blocks,
+        pyproject_meta=pyproject_meta,
+        package_meta=package_meta,
+        repo_name=name,
+        github_url=github_url,
+    )
+    features = _extract_features(sections, name, language, install_command)
+    commit = _pick_remote_commit_diff(owner_login, name)
+    file_tree = _build_file_tree(raw_tree, commit.diff_file)
+    version = str(pyproject_meta.get("version") or "")
+
+    return RepoData(
+        name=name,
+        tagline=tagline,
+        install_command=install_command,
+        features=features,
+        commit=commit,
+        github_url=github_url,
+        cta=f"Star {owner_login}/{name} on GitHub",
+        owner=owner_login,
+        stars=stars,
+        forks=forks,
+        language=language,
+        version=version,
+        topics=topics,
+        default_branch=default_branch,
+        file_tree=file_tree,
+    )
+
+
+def scan_repository(target: str | Path = ".") -> RepoData:
+    """Scan either a remote GitHub repo (`owner/repo` or URL) or a local Git repository."""
+    github_ref = parse_github_target(target)
+    if github_ref is not None:
+        owner, repo = github_ref
+        return scan_github_repository(owner, repo)
+    return _scan_local_repository(Path(target))

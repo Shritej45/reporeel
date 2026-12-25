@@ -17,8 +17,10 @@ dist/
 
 # Rendered outputs & previews
 *.mp4
+*.wav
 launch.html
 preview.html
+uv_preview.html
 
 # OS files
 .DS_Store

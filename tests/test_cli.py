@@ -20,13 +20,30 @@ def test_cli_version_and_help() -> None:
 
     help_res = runner.invoke(app, ["render", "--help"])
     assert help_res.exit_code == 0
-    assert "--format" in help_res.stdout
-    assert "--theme" in help_res.stdout
-    assert "--output" in help_res.stdout
-    assert "--dry-run" in help_res.stdout
+    for flag in (
+        "--format",
+        "--style",
+        "--theme",
+        "--accent",
+        "--output",
+        "--dry-run",
+        "--no-audio",
+        "--no-voice",
+        "--voice",
+        "--script",
+        "--sfx-dir",
+    ):
+        assert flag in help_res.stdout
 
 
-def test_cli_render_dry_run(tmp_path: Path) -> None:
+def test_cli_sfx_init_creates_folder_and_readme(tmp_path: Path) -> None:
+    sfx_dir = tmp_path / "my-sfx"
+    res = runner.invoke(app, ["sfx-init", "--dir", str(sfx_dir)])
+    assert res.exit_code == 0
+    assert (sfx_dir / "README.txt").is_file()
+
+
+def test_cli_render_dry_run_styles_and_flags(tmp_path: Path) -> None:
     repo = tmp_path / "my-app"
     repo.mkdir()
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
@@ -49,10 +66,16 @@ def test_cli_render_dry_run(tmp_path: Path) -> None:
             str(repo),
             "--format",
             "9:16",
+            "--style",
+            "bento",
             "--theme",
             "light",
+            "--accent",
+            "emerald",
             "--output",
             str(out_target),
+            "--no-audio",
+            "--no-voice",
             "--dry-run",
         ],
     )
@@ -63,7 +86,9 @@ def test_cli_render_dry_run(tmp_path: Path) -> None:
     html_text = html_file.read_text(encoding="utf-8")
     assert "my-app" in html_text
     assert 'data-format="9:16"' in html_text
+    assert 'data-style="bento"' in html_text
     assert 'data-theme="light"' in html_text
+    assert 'data-accent="emerald"' in html_text
     assert "pip install my-app" in html_text
 
 

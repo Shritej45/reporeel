@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gitreel"
 version = "0.1.0"
-description = "Turn any local Git repository into a crisp 30-second animated launch or changelog MP4 — 100% locally with zero cloud API keys."
+description = "Turn any local Git repository or public GitHub repo into a Screen Studio-style launch MP4 with voiceover and studio SFX."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ keywords = [
     "launch-video",
     "playwright",
     "ffmpeg",
+    "voiceover",
     "agent-skill",
 ]
 classifiers = [
@@ -37,6 +38,7 @@ classifiers = [
     "Topic :: Software Development :: Documentation",
 ]
 dependencies = [
+    "edge-tts>=7.0.0",
     "playwright>=1.44.0",
     "typer>=0.12.0",
     "tomli>=2.0.0; python_version < '3.11'",

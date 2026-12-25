@@ -1,15 +1,17 @@
+<!-- DEMO VIDEO HERE -->
+
 # gitreel
 
-Turn any local Git repository into a crisp 30-second animated launch or changelog MP4 — 100% locally with zero cloud API keys.
+Turn any local Git repository or public GitHub repo into a Screen Studio–style launch MP4 — complete with cursor zoom choreography, human-sounding voiceover narration, adaptive palettes, and extensible studio SFX.
 
 ## Features
 
-- **Zero Cloud Keys & Zero SaaS** — Scans your local Git repo and renders entirely on your machine.
-- **5 Deterministic Animated Scenes** — Hook, terminal install typing, Git diff highlight, key feature cards, and GitHub CTA outro.
-- **Widescreen & Vertical Presets** — Export crisp 30fps `1920x1080` (`16:9`) or `1080x1920` (`9:16`) MP4s in `dark` or `light` themes.
-- **Memory-Safe Virtual-Time Renderer** — Steps frame-by-frame in headless Playwright and streams PNGs directly into FFmpeg, keeping RAM usage lean on 8 GB laptops.
-- **Instant HTML Preview (`--dry-run`)** — Inspect the self-contained interactive timeline in any browser without needing FFmpeg.
-- **Agent-Ready (`SKILL.md`)** — Drop-in skill for Codex, Claude Code, and Cursor so your coding agent can generate release videos on demand.
+- **Local & Public GitHub Repos** — Render any local Git repository or pass `owner/repo` / `https://github.com/owner/repo` with zero auth tokens.
+- **Screen Studio Cursor & Zoom Choreography** — Animated pointer, Star button click-and-increment, file tree drill-down, code/diff viewer, floating terminal typing, and feature highlights over 21 crisp seconds.
+- **Three Layout Styles & Adaptive Palettes** — Switch between `--style github` (GitHub workspace), `--style bento` (bento dashboard), and `--style terminal` (CLI-first TUI), with auto-adaptive accents for Python/AI, Rust/Go/CLI, TypeScript/Web, or custom `--accent`.
+- **Human-Sounding Voiceover (`edge-tts`)** — Auto-tailored 18–20s narration script per repo type (`en-US-ChristopherNeural` by default), custom `--script "..."`, configurable `--voice`, or `--no-voice` with graceful offline fallback.
+- **Extensible Studio SFX + Ducking** — Built-in stdlib SFX (`click`, `star_pop`, `whoosh_in`, `whoosh_out`, `key_tap`, `card_reveal`, `outro_chime`) automatically ducked under narration, or drop real `.wav`/`.mp3` packs into `~/.gitreel/sfx/` via `gitreel sfx-init`.
+- **Memory-Safe Virtual-Time Renderer** — Steps frame-by-frame in headless Playwright and streams PNGs + mixed audio into FFmpeg (`H.264` + `AAC`), staying lean on 8 GB laptops.
 
 ## Quickstart
 
@@ -28,24 +30,37 @@ playwright install chromium
 ### Usage
 
 ```bash
-# Render a 16:9 dark-mode launch video from the current repository
-gitreel render . --format 16:9 --theme dark --output launch.mp4
+# Render a Screen Studio GitHub showcase for any public repo (auto voiceover + SFX)
+gitreel render https://github.com/astral-sh/uv --format 16:9 --style github --theme dark --output uv_showcase.mp4
 
-# Render a 9:16 vertical clip in light mode
-gitreel render /path/to/repo --format 9:16 --theme light --output reel.mp4
+# Render a local repo using the bento layout with a custom script and voice
+gitreel render . --style bento --voice en-US-JennyNeural --script "Meet gitreel. Turn any repo into a launch video in one command." --output launch.mp4
+
+# Render a developer CLI-first vertical clip with no voiceover
+gitreel render owner/repo --format 9:16 --style terminal --no-voice --output reel.mp4
+
+# Initialize ~/.gitreel/sfx/ for custom .wav/.mp3 sound packs
+gitreel sfx-init
 
 # Generate a self-contained interactive HTML preview (no FFmpeg required)
 gitreel render . --dry-run
 ```
 
-## CLI Options
+## CLI Options (`gitreel render`)
 
-| Option | Default | Choices | Description |
+| Option | Default | Values | Description |
 | --- | --- | --- | --- |
-| `path` | `.` | Any local path | Path inside a local Git repository |
+| `target` | `.` | Local path or GitHub repo | Local Git repo path, `owner/repo`, or `https://github.com/owner/repo` |
 | `--format`, `-f` | `16:9` | `16:9`, `9:16` | Video dimensions (`1920x1080` or `1080x1920`) |
-| `--theme`, `-t` | `dark` | `dark`, `light` | Color theme for all five scenes |
+| `--style`, `-s` | `github` | `github`, `bento`, `terminal` | Showcase layout style |
+| `--theme`, `-t` | `dark` | `dark`, `light` | Color theme for the workspace and overlays |
+| `--accent`, `-a` | `auto` | `auto`, `violet`, `amber`, `emerald`, `blue`, `#RRGGBB` | Accent palette (auto-adapts to language/topics by default) |
 | `--output`, `-o` | `launch.mp4` | File path | Output `.mp4` path (or `.html` in `--dry-run`) |
+| `--voice` | `en-US-ChristopherNeural` | Any Edge TTS voice | Neural voice used for narration |
+| `--script` | `None` | String | Custom narration script text (`~40` words recommended) |
+| `--no-voice` | `false` | Flag | Disable voiceover narration |
+| `--audio` / `--no-audio` | `--audio` | Flag | Enable or disable synthesized/custom SFX |
+| `--sfx-dir` | `~/.gitreel/sfx` | Directory path | Custom folder containing `.wav`/`.mp3` SFX overrides |
 | `--dry-run` | `false` | Flag | Output only the interactive HTML preview |
 
 ## Agent Skill (`SKILL.md`)

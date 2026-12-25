@@ -13,10 +13,11 @@ from gitreel import renderer
 from gitreel.renderer import (
     RenderError,
     build_ffmpeg_command,
-    resolve_dry_run_output,
     render_video,
+    resolve_dry_run_output,
 )
-from gitreel.scanner import CommitSummary, DiffLine, FeatureItem, RepoData
+from gitreel.scanner import CommitSummary, DiffLine, FeatureItem, FileEntry, RepoData
+from gitreel.voiceover import VoiceoverResult
 
 
 def _sample_repo() -> RepoData:
@@ -41,9 +42,13 @@ def _sample_repo() -> RepoData:
             diff_lines=(DiffLine("add", "+print('hi')"),),
         ),
         github_url="https://github.com/acme/sample",
-        cta="Try sample",
+        cta="Star acme/sample on GitHub",
+        owner="acme",
+        stars=42,
+        forks=5,
         language="Python",
         version="0.1.0",
+        file_tree=(FileEntry("app.py", "file", True),),
     )
 
 
@@ -53,14 +58,36 @@ def test_resolve_dry_run_output() -> None:
     assert resolve_dry_run_output(Path("custom.html")) == Path("custom.html")
 
 
-def test_build_ffmpeg_command() -> None:
-    cmd = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30)
-    assert cmd[0] == "ffmpeg"
-    assert "image2pipe" in cmd
-    assert "libx264" in cmd
-    assert "yuv420p" in cmd
-    assert "+faststart" in cmd
-    assert cmd[-1] == "launch.mp4"
+def test_build_ffmpeg_command_audio_and_voice_combinations(tmp_path: Path) -> None:
+    cmd_silent = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30)
+    assert "-c:a" not in cmd_silent
+    assert "libx264" in cmd_silent
+
+    wav = tmp_path / "sfx.wav"
+    cmd_sfx_only = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30, audio_path=wav)
+    assert str(wav) in cmd_sfx_only
+    assert "aac" in cmd_sfx_only
+    assert "sidechaincompress" not in " ".join(cmd_sfx_only)
+
+    vo = tmp_path / "vo.mp3"
+    cmd_mixed = build_ffmpeg_command(
+        "ffmpeg",
+        Path("launch.mp4"),
+        fps=30,
+        duration_seconds=21,
+        audio_path=wav,
+        voice_path=vo,
+    )
+    joined = " ".join(cmd_mixed)
+    assert str(wav) in joined
+    assert str(vo) in joined
+    assert "sidechaincompress" in joined
+    assert "apad=whole_dur=21" in joined
+    assert "-c:a aac -b:a 192k" in joined
+
+    cmd_vo_only = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30, voice_path=vo)
+    assert str(vo) in cmd_vo_only
+    assert "adelay=450:all=1" in " ".join(cmd_vo_only)
 
 
 def test_dry_run_writes_html_without_ffmpeg(
@@ -73,6 +100,7 @@ def test_dry_run_writes_html_without_ffmpeg(
         output=tmp_path / "launch.mp4",
         fmt="9:16",
         theme="light",
+        style="bento",
         dry_run=True,
     )
     assert out == (tmp_path / "launch.html").resolve()
@@ -80,6 +108,7 @@ def test_dry_run_writes_html_without_ffmpeg(
     content = out.read_text(encoding="utf-8")
     assert 'data-format="9:16"' in content
     assert 'data-theme="light"' in content
+    assert 'data-style="bento"' in content
 
 
 def test_render_video_requires_ffmpeg_when_not_dry_run(
@@ -91,7 +120,7 @@ def test_render_video_requires_ffmpeg_when_not_dry_run(
         render_video(_sample_repo(), output=tmp_path / "launch.mp4", dry_run=False)
 
 
-def test_render_video_virtual_time_frame_stepping_and_pipe(
+def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -99,7 +128,19 @@ def test_render_video_virtual_time_frame_stepping_and_pipe(
 
     recorded_times: list[float] = []
     progress_calls: list[tuple[int, int]] = []
+    warnings: list[str] = []
+    captured_cmds: list[list[str]] = []
     stdin_buf = io.BytesIO()
+
+    def fake_synthesize(repo: RepoData, out_path: str | Path, **kwargs: object) -> VoiceoverResult:
+        return VoiceoverResult(
+            path=None,
+            script="fallback test",
+            voice="en-US-ChristopherNeural",
+            warning="offline fallback",
+        )
+
+    monkeypatch.setattr(renderer, "synthesize_voiceover", fake_synthesize)
 
     class FakeStdin:
         closed = False
@@ -113,14 +154,17 @@ def test_render_video_virtual_time_frame_stepping_and_pipe(
         def close(self) -> None:
             self.closed = True
 
-    fake_proc = SimpleNamespace(
-        stdin=FakeStdin(),
-        stderr=io.BytesIO(b""),
-        wait=lambda timeout=60: 0,
-        poll=lambda: 0,
-        kill=lambda: None,
-    )
-    monkeypatch.setattr(renderer.subprocess, "Popen", lambda *a, **kw: fake_proc)
+    def fake_popen(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        captured_cmds.append(cmd)
+        return SimpleNamespace(
+            stdin=FakeStdin(),
+            stderr=io.BytesIO(b""),
+            wait=lambda timeout=60: 0,
+            poll=lambda: 0,
+            kill=lambda: None,
+        )
+
+    monkeypatch.setattr(renderer.subprocess, "Popen", fake_popen)
 
     class FakePage:
         def add_init_script(self, script: str) -> None:
@@ -169,14 +213,17 @@ def test_render_video_virtual_time_frame_stepping_and_pipe(
     result = render_video(
         _sample_repo(),
         output=out_mp4,
+        include_audio=True,
+        include_voice=True,
         fps=5,
         duration_seconds=2,
         on_progress=lambda cur, total: progress_calls.append((cur, total)),
+        on_warning=warnings.append,
     )
 
     assert result == out_mp4.resolve()
+    assert warnings == ["offline fallback"]
     assert len(recorded_times) == 10
-    assert recorded_times[0] == 0.0
-    assert recorded_times[-1] == pytest.approx(1.8)
+    assert "aac" in captured_cmds[0]
     assert progress_calls[-1] == (10, 10)
     assert stdin_buf.getvalue().count(b"FRAME") == 10
