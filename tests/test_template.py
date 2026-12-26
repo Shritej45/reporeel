@@ -1,11 +1,11 @@
-"""Unit tests for gitreel.template."""
+"""Unit tests for reporeel.template."""
 
 from __future__ import annotations
 
 import pytest
 
-from gitreel.scanner import CommitSummary, DiffLine, FeatureItem, FileEntry, RepoData
-from gitreel.template import get_dimensions, render_html, resolve_adaptive_palette
+from reporeel.scanner import CommitSummary, DiffLine, FeatureItem, FileEntry, RepoData
+from reporeel.template import get_dimensions, render_html, resolve_adaptive_palette
 
 
 def _sample_repo(
@@ -123,7 +123,8 @@ def test_render_html_all_styles_formats_and_themes(
     ):
         assert elem_id in html_out
 
-    assert "window.__gitreelRenderAt" in html_out
+    assert "window.__reporeelRenderAt" in html_out
+    assert "Rendered locally with reporeel" in html_out
     assert "1,234" in html_out
     assert "1,235" in html_out
     assert "github.com/acme/demo-reel" in html_out

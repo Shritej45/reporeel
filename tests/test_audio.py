@@ -1,4 +1,4 @@
-"""Unit tests for gitreel.audio."""
+"""Unit tests for reporeel.audio."""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ import struct
 import wave
 from pathlib import Path
 
-from gitreel.audio import (
+from reporeel.audio import (
     SAMPLE_RATE,
     SFX_FILENAMES,
     generate_soundtrack,
     init_sfx_dir,
     load_sfx_clip,
 )
-from gitreel.timeline import DURATION_SECONDS, compute_key_tap_times
+from reporeel.timeline import DURATION_SECONDS, compute_key_tap_times
 
 
 def _write_test_wav(path: Path, amplitude: int = 12000, frames: int = 441) -> None:
@@ -25,7 +25,7 @@ def _write_test_wav(path: Path, amplitude: int = 12000, frames: int = 441) -> No
 
 
 def test_compute_key_tap_times_deterministic_and_bounded() -> None:
-    cmd = "pip install gitreel"
+    cmd = "pip install reporeel"
     taps = compute_key_tap_times(cmd)
     assert len(taps) == len(cmd)
     assert taps == sorted(taps)

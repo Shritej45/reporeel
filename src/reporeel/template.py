@@ -7,8 +7,8 @@ import json
 import re
 from typing import Literal
 
-from gitreel.scanner import FileEntry, RepoData
-from gitreel.timeline import (
+from reporeel.scanner import FileEntry, RepoData
+from reporeel.timeline import (
     CODE_ZOOM_END,
     CODE_ZOOM_OUT_END,
     CODE_ZOOM_OUT_START,
@@ -650,7 +650,7 @@ def render_html(
               <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z"></path></svg>
               <span>{escaped_browser_url}</span>
             </div>
-            <div class="chrome-spacer">gitreel</div>
+            <div class="chrome-spacer">reporeel</div>
           </div>
 
           <header class="gh-topbar">
@@ -793,7 +793,7 @@ def render_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{escaped_owner}/{escaped_name} — gitreel showcase</title>
+  <title>{escaped_owner}/{escaped_name} — reporeel showcase</title>
   <style>
     :root {{
       --studio-bg: {p["studio_bg"]};
@@ -1693,7 +1693,7 @@ def render_html(
 </head>
 <body>
   <div class="viewport-shell">
-    <main class="stage" id="gitreel-stage">
+    <main class="stage" id="reporeel-stage">
       <div class="studio-wallpaper"></div>
       <div class="studio-dots"></div>
 
@@ -1726,7 +1726,7 @@ def render_html(
           <span class="outro-stat-pill">{escaped_lang}</span>
         </div>
         <div class="outro-url-card">{escaped_url}</div>
-        <p class="outro-foot">{escaped_cta} · Rendered locally with gitreel</p>
+        <p class="outro-foot">{escaped_cta} · Rendered locally with reporeel</p>
       </section>
 
       <div class="timeline-track">
@@ -1749,7 +1749,7 @@ def render_html(
   <script>
     (() => {{
       const META = {runtime_payload};
-      window.__gitreelMeta = META;
+      window.__reporeelMeta = META;
       const TL = META.timeline;
 
       const clamp01 = (v) => Math.max(0, Math.min(1, v));
@@ -1819,7 +1819,7 @@ def render_html(
         return count;
       }}
 
-      window.__gitreelRenderAt = function renderAt(rawTime) {{
+      window.__reporeelRenderAt = function renderAt(rawTime) {{
         const t = Math.max(0, Math.min(META.duration, Number(rawTime) || 0));
         timelineFill.style.width = `${{(t / META.duration) * 100}}%`;
 
@@ -2037,14 +2037,14 @@ def render_html(
         outroStage.style.transform = `scale(${{lerp(0.97, 1.0, outroVis).toFixed(4)}})`;
       }};
 
-      const isCapture = Boolean(window.__GITREEL_CAPTURE__) || navigator.webdriver;
+      const isCapture = Boolean(window.__REPOREEL_CAPTURE__) || navigator.webdriver;
       if (isCapture) {{
         document.body.classList.add("capture-mode");
-        window.__gitreelRenderAt(0);
+        window.__reporeelRenderAt(0);
         return;
       }}
 
-      const stage = document.getElementById("gitreel-stage");
+      const stage = document.getElementById("reporeel-stage");
       function fitStage() {{
         const scale = Math.min((window.innerWidth - 28) / META.width, (window.innerHeight - 86) / META.height, 1);
         stage.style.transform = `scale(${{Math.max(0.15, scale)}})`;
@@ -2074,7 +2074,7 @@ def render_html(
         playing = false;
         toggleBtn.textContent = "Play";
         currentT = parseFloat(scrubber.value) || 0;
-        window.__gitreelRenderAt(currentT);
+        window.__reporeelRenderAt(currentT);
         updateHud(currentT);
       }});
 
@@ -2082,7 +2082,7 @@ def render_html(
         btn.addEventListener("click", () => {{
           currentT = parseFloat(btn.getAttribute("data-jump")) || 0;
           lastTs = performance.now();
-          window.__gitreelRenderAt(currentT);
+          window.__reporeelRenderAt(currentT);
           updateHud(currentT);
         }});
       }});
@@ -2092,12 +2092,12 @@ def render_html(
         lastTs = now;
         if (playing) {{
           currentT = (currentT + dt) % META.duration;
-          window.__gitreelRenderAt(currentT);
+          window.__reporeelRenderAt(currentT);
           updateHud(currentT);
         }}
         requestAnimationFrame(tick);
       }}
-      window.__gitreelRenderAt(0);
+      window.__reporeelRenderAt(0);
       updateHud(0);
       requestAnimationFrame(tick);
     }})();

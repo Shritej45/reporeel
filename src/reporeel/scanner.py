@@ -1,4 +1,4 @@
-"""Local Git and remote GitHub repository scanner for gitreel."""
+"""Local Git and remote GitHub repository scanner for reporeel."""
 
 from __future__ import annotations
 
@@ -87,6 +87,9 @@ class RepoData:
     topics: tuple[str, ...] = ()
     default_branch: str = "main"
     file_tree: tuple[FileEntry, ...] = ()
+    has_skill_md: bool = False
+    has_pyproject: bool = False
+    has_package_json: bool = False
 
 
 _LOCKFILE_NAMES = {
@@ -193,7 +196,12 @@ _README_CANDIDATES = (
 _MAX_DIFF_LINES = 12
 _MAX_DIFF_LINE_CHARS = 74
 _GITHUB_API_BASE = "https://api.github.com"
-_USER_AGENT = "gitreel/0.1.0 (+https://github.com/shritej45/gitreel)"
+_USER_AGENT = "reporeel/0.1.0 (+https://github.com/shritej45/reporeel)"
+
+
+def _strip_git_suffix(repo: str) -> str:
+    """Strip any trailing `.git` suffix (case-insensitive) from a repository slug."""
+    return repo[:-4] if repo.lower().endswith(".git") else repo
 
 
 def parse_github_target(target: str | Path) -> tuple[str, str] | None:
@@ -203,28 +211,28 @@ def parse_github_target(target: str | Path) -> tuple[str, str] | None:
         return None
 
     url_match = re.match(
-        r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?$",
+        r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:[/?#].*)?$",
         raw,
         flags=re.IGNORECASE,
     )
     if url_match:
-        return url_match.group(1), url_match.group(2)
+        owner, repo = url_match.group(1), _strip_git_suffix(url_match.group(2))
+        return owner, repo
 
     scp_match = re.match(
-        r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)/?$",
         raw,
         flags=re.IGNORECASE,
     )
     if scp_match:
-        return scp_match.group(1), scp_match.group(2)
+        owner, repo = scp_match.group(1), _strip_git_suffix(scp_match.group(2))
+        return owner, repo
 
     # Treat `owner/repo` as remote only if it is not an existing local path.
     if "/" in raw and "\\" not in raw and not raw.startswith((".", "~")):
         shorthand = re.fullmatch(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", raw)
         if shorthand and not Path(raw).exists():
-            owner, repo = shorthand.group(1), shorthand.group(2)
-            if repo.endswith(".git"):
-                repo = repo[:-4]
+            owner, repo = shorthand.group(1), _strip_git_suffix(shorthand.group(2))
             return owner, repo
 
     return None
@@ -1082,16 +1090,22 @@ def _scan_local_repository(path: Path) -> RepoData:
     commit = _extract_commit_summary(repo_root)
 
     raw_tree: list[tuple[str, FileEntryKind]] = []
+    has_skill_md = False
     try:
         for child in repo_root.iterdir():
             if child.name in _IGNORED_TREE_DIRS:
                 continue
+            lower_name = child.name.lower()
+            if lower_name == "skill.md" or lower_name in {".claude", ".claude-plugin", ".agents"}:
+                has_skill_md = True
             if child.is_dir():
                 raw_tree.append((child.name, "dir"))
             elif child.is_file():
                 raw_tree.append((child.name, "file"))
     except OSError:
         pass
+    if not has_skill_md and (repo_root / "SKILL.md").is_file():
+        has_skill_md = True
     file_tree = _build_file_tree(raw_tree, commit.diff_file)
 
     return RepoData(
@@ -1110,6 +1124,9 @@ def _scan_local_repository(path: Path) -> RepoData:
         topics=topics,
         default_branch=default_branch,
         file_tree=file_tree,
+        has_skill_md=has_skill_md,
+        has_pyproject=bool(pyproject_meta) or (repo_root / "pyproject.toml").is_file(),
+        has_package_json=bool(package_meta) or (repo_root / "package.json").is_file(),
     )
 
 
@@ -1290,6 +1307,7 @@ def scan_github_repository(owner: str, repo: str) -> RepoData:
     raw_tree: list[tuple[str, FileEntryKind]] = []
     has_pyproject = False
     has_package_json = False
+    has_skill_md = False
     if isinstance(contents, list):
         for entry in contents:
             if not isinstance(entry, dict):
@@ -1298,10 +1316,13 @@ def scan_github_repository(owner: str, repo: str) -> RepoData:
             etype: FileEntryKind = "dir" if entry.get("type") == "dir" else "file"
             if ename:
                 raw_tree.append((ename, etype))
-                if ename == "pyproject.toml":
+                lower_e = ename.lower()
+                if lower_e == "pyproject.toml":
                     has_pyproject = True
-                elif ename == "package.json":
+                elif lower_e == "package.json":
                     has_package_json = True
+                elif lower_e == "skill.md" or lower_e in {".claude", ".claude-plugin", ".agents"}:
+                    has_skill_md = True
 
     readme_text = _fetch_remote_readme(owner_login, name)
     h1_title, sections, code_blocks = _parse_readme_sections(readme_text)
@@ -1352,6 +1373,9 @@ def scan_github_repository(owner: str, repo: str) -> RepoData:
         topics=topics,
         default_branch=default_branch,
         file_tree=file_tree,
+        has_skill_md=has_skill_md or ("skill" in commit.diff_file.lower()),
+        has_pyproject=has_pyproject,
+        has_package_json=has_package_json,
     )
 
 

@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "gitreel"
+name = "reporeel"
 version = "0.1.0"
 description = "Turn any local Git repository or public GitHub repo into a Screen Studio-style launch MP4 with voiceover and studio SFX."
 readme = "README.md"
@@ -49,11 +49,16 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/shritej45/reporeel"
+Repository = "https://github.com/shritej45/reporeel"
+Issues = "https://github.com/shritej45/reporeel/issues"
+
 [project.scripts]
-gitreel = "gitreel.cli:main"
+reporeel = "reporeel.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/gitreel"]
+packages = ["src/reporeel"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

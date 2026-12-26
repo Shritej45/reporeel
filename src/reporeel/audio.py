@@ -1,4 +1,4 @@
-"""Extensible SFX pack loader and procedural studio sound-effects engine for gitreel."""
+"""Extensible SFX pack loader and procedural studio sound-effects engine for reporeel."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import wave
 from collections.abc import Sequence
 from pathlib import Path
 
-from gitreel.timeline import (
+from reporeel.timeline import (
     CODE_ZOOM_OUT_START,
     CODE_ZOOM_START,
     DURATION_SECONDS,
@@ -43,8 +43,8 @@ SFX_FILENAMES: dict[str, str] = {
 
 
 def default_sfx_dir() -> Path:
-    """Return the default user SFX override directory (`~/.gitreel/sfx`)."""
-    return Path.home() / ".gitreel" / "sfx"
+    """Return the default user SFX override directory (`~/.reporeel/sfx`)."""
+    return Path.home() / ".reporeel" / "sfx"
 
 
 def init_sfx_dir(target_dir: str | Path | None = None) -> Path:
@@ -52,12 +52,12 @@ def init_sfx_dir(target_dir: str | Path | None = None) -> Path:
     sfx_path = Path(target_dir).expanduser().resolve() if target_dir else default_sfx_dir()
     sfx_path.mkdir(parents=True, exist_ok=True)
 
-    readme_text = """gitreel Custom SFX Pack Directory
-==================================
+    readme_text = """reporeel Custom SFX Pack Directory
+===================================
 
-Place any of the sound files below inside this folder to replace gitreel's
+Place any of the sound files below inside this folder to replace reporeel's
 built-in procedural sound effects. Any missing file automatically falls back
-to gitreel's built-in synthesizer, so you can customize as many or as few
+to reporeel's built-in synthesizer, so you can customize as many or as few
 cues as you like.
 
 Supported filenames (.wav preferred, .mp3 also supported when FFmpeg is installed):

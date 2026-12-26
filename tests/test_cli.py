@@ -1,4 +1,4 @@
-"""CLI tests for gitreel."""
+"""CLI tests for reporeel."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from gitreel import __version__
-from gitreel.cli import app
+from reporeel import __version__
+from reporeel.cli import app
 
 runner = CliRunner()
 

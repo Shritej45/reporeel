@@ -1,4 +1,4 @@
-"""Unit tests for gitreel.renderer."""
+"""Unit tests for reporeel.renderer."""
 
 from __future__ import annotations
 
@@ -9,15 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from gitreel import renderer
-from gitreel.renderer import (
+from reporeel import renderer
+from reporeel.renderer import (
+    AudioDurationPlan,
     RenderError,
     build_ffmpeg_command,
+    build_mux_command,
     render_video,
     resolve_dry_run_output,
 )
-from gitreel.scanner import CommitSummary, DiffLine, FeatureItem, FileEntry, RepoData
-from gitreel.voiceover import VoiceoverResult
+from reporeel.scanner import CommitSummary, DiffLine, FeatureItem, FileEntry, RepoData
+from reporeel.voiceover import VoiceoverResult
 
 
 def _sample_repo() -> RepoData:
@@ -58,7 +60,7 @@ def test_resolve_dry_run_output() -> None:
     assert resolve_dry_run_output(Path("custom.html")) == Path("custom.html")
 
 
-def test_build_ffmpeg_command_audio_and_voice_combinations(tmp_path: Path) -> None:
+def test_build_ffmpeg_and_mux_commands_with_duration_guard(tmp_path: Path) -> None:
     cmd_silent = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30)
     assert "-c:a" not in cmd_silent
     assert "libx264" in cmd_silent
@@ -70,24 +72,33 @@ def test_build_ffmpeg_command_audio_and_voice_combinations(tmp_path: Path) -> No
     assert "sidechaincompress" not in " ".join(cmd_sfx_only)
 
     vo = tmp_path / "vo.mp3"
-    cmd_mixed = build_ffmpeg_command(
+    cmd_guarded = build_mux_command(
         "ffmpeg",
+        tmp_path / "vid.mp4",
         Path("launch.mp4"),
-        fps=30,
-        duration_seconds=21,
+        duration_plan=AudioDurationPlan(atempo=1.18, pad_seconds=2.5, target_duration=23.5),
         audio_path=wav,
         voice_path=vo,
     )
-    joined = " ".join(cmd_mixed)
-    assert str(wav) in joined
-    assert str(vo) in joined
+    joined = " ".join(cmd_guarded)
+    assert "tpad=stop_mode=clone:stop_duration=2.500" in joined
+    assert "atempo=1.1800" in joined
     assert "sidechaincompress" in joined
-    assert "apad=whole_dur=21" in joined
+    assert "apad=whole_dur=23.500" in joined
     assert "-c:a aac -b:a 192k" in joined
 
-    cmd_vo_only = build_ffmpeg_command("ffmpeg", Path("launch.mp4"), fps=30, voice_path=vo)
-    assert str(vo) in cmd_vo_only
-    assert "adelay=450:all=1" in " ".join(cmd_vo_only)
+    cmd_fast_copy = build_mux_command(
+        "ffmpeg",
+        tmp_path / "vid.mp4",
+        Path("launch.mp4"),
+        duration_plan=AudioDurationPlan(atempo=1.05, pad_seconds=0.0, target_duration=21.0),
+        audio_path=wav,
+        voice_path=vo,
+    )
+    joined_copy = " ".join(cmd_fast_copy)
+    assert "-c:v copy" in joined_copy
+    assert "tpad" not in joined_copy
+    assert "atempo=1.0500" in joined_copy
 
 
 def test_dry_run_writes_html_without_ffmpeg(
@@ -124,12 +135,12 @@ def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(renderer.shutil, "which", lambda _name: "ffmpeg")
+    monkeypatch.setattr(renderer.shutil, "which", lambda name: name if name in ("ffmpeg", "ffprobe") else None)
 
     recorded_times: list[float] = []
     progress_calls: list[tuple[int, int]] = []
     warnings: list[str] = []
-    captured_cmds: list[list[str]] = []
+    mux_cmds: list[list[str]] = []
     stdin_buf = io.BytesIO()
 
     def fake_synthesize(repo: RepoData, out_path: str | Path, **kwargs: object) -> VoiceoverResult:
@@ -141,6 +152,7 @@ def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
         )
 
     monkeypatch.setattr(renderer, "synthesize_voiceover", fake_synthesize)
+    monkeypatch.setattr(renderer, "probe_media_duration", lambda _probe, _path: 2.0)
 
     class FakeStdin:
         closed = False
@@ -155,7 +167,6 @@ def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
             self.closed = True
 
     def fake_popen(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        captured_cmds.append(cmd)
         return SimpleNamespace(
             stdin=FakeStdin(),
             stderr=io.BytesIO(b""),
@@ -164,11 +175,16 @@ def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
             kill=lambda: None,
         )
 
+    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        mux_cmds.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
     monkeypatch.setattr(renderer.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(renderer.subprocess, "run", fake_run)
 
     class FakePage:
         def add_init_script(self, script: str) -> None:
-            assert "__GITREEL_CAPTURE__" in script
+            assert "__REPOREEL_CAPTURE__" in script
 
         def goto(self, uri: str, wait_until: str = "load") -> None:
             assert uri.startswith("file://")
@@ -224,6 +240,6 @@ def test_render_video_frame_stepping_voice_fallback_and_audio_mux(
     assert result == out_mp4.resolve()
     assert warnings == ["offline fallback"]
     assert len(recorded_times) == 10
-    assert "aac" in captured_cmds[0]
+    assert mux_cmds and "aac" in mux_cmds[0]
     assert progress_calls[-1] == (10, 10)
     assert stdin_buf.getvalue().count(b"FRAME") == 10

@@ -1,4 +1,4 @@
-"""Unit tests for gitreel.scanner."""
+"""Unit tests for reporeel.scanner."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from gitreel import scanner
-from gitreel.scanner import RepoScanError, parse_github_target, scan_repository
+from reporeel import scanner
+from reporeel.scanner import RepoScanError, parse_github_target, scan_repository
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -32,11 +32,13 @@ def _init_git_repo(repo: Path) -> None:
 def test_parse_github_target_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert parse_github_target("https://github.com/astral-sh/uv") == ("astral-sh", "uv")
     assert parse_github_target("https://github.com/astral-sh/uv.git") == ("astral-sh", "uv")
+    assert parse_github_target("https://github.com/astral-sh/uv.git/") == ("astral-sh", "uv")
     assert parse_github_target("https://github.com/astral-sh/uv/tree/main") == ("astral-sh", "uv")
     assert parse_github_target("git@github.com:astral-sh/uv.git") == ("astral-sh", "uv")
 
     monkeypatch.chdir(tmp_path)
     assert parse_github_target("astral-sh/uv") == ("astral-sh", "uv")
+    assert parse_github_target("astral-sh/uv.git") == ("astral-sh", "uv")
 
     local_sub = tmp_path / "org" / "repo"
     local_sub.mkdir(parents=True)

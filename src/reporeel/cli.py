@@ -1,4 +1,4 @@
-"""Command-line interface for gitreel."""
+"""Command-line interface for reporeel."""
 
 from __future__ import annotations
 
@@ -8,15 +8,15 @@ from typing import Optional, cast
 
 import typer
 
-from gitreel import __version__
-from gitreel.audio import init_sfx_dir
-from gitreel.renderer import RenderError, render_video
-from gitreel.scanner import RepoScanError, scan_repository
-from gitreel.template import StyleName, ThemeName, VideoFormat
-from gitreel.voiceover import DEFAULT_VOICE
+from reporeel import __version__
+from reporeel.audio import init_sfx_dir
+from reporeel.renderer import RenderError, render_video
+from reporeel.scanner import RepoScanError, scan_repository
+from reporeel.template import StyleName, ThemeName, VideoFormat
+from reporeel.voiceover import DEFAULT_VOICE
 
 app = typer.Typer(
-    name="gitreel",
+    name="reporeel",
     add_completion=False,
     no_args_is_help=True,
     help="Turn any local Git repository or public GitHub repo into a Screen Studio-style launch MP4.",
@@ -47,7 +47,7 @@ class StyleOption(str, Enum):
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"gitreel {__version__}")
+        typer.echo(f"reporeel {__version__}")
         raise typer.Exit()
 
 
@@ -59,10 +59,10 @@ def root(
         "-V",
         callback=_version_callback,
         is_eager=True,
-        help="Show the gitreel version and exit.",
+        help="Show the reporeel version and exit.",
     ),
 ) -> None:
-    """gitreel CLI root command."""
+    """reporeel CLI root command."""
 
 
 @app.command("render")
@@ -132,7 +132,7 @@ def render_command(
     sfx_dir: Optional[Path] = typer.Option(
         None,
         "--sfx-dir",
-        help="Custom SFX folder containing click.wav, star_pop.wav, whoosh_in.wav, etc.",
+        help="Custom SFX folder containing click.wav, star_pop.wav, whoosh_in.wav, etc. (defaults to ~/.reporeel/sfx).",
     ),
 ) -> None:
     """Scan a local or GitHub repository and render a Screen Studio-style launch video."""
@@ -191,10 +191,10 @@ def sfx_init_command(
         None,
         "--dir",
         "-d",
-        help="Target directory for custom SFX clips (defaults to ~/.gitreel/sfx).",
+        help="Target directory for custom SFX clips (defaults to ~/.reporeel/sfx).",
     ),
 ) -> None:
-    """Create the custom SFX pack folder (~/.gitreel/sfx) with filenames and CC0 sources."""
+    """Create the custom SFX pack folder (~/.reporeel/sfx) with filenames and CC0 sources."""
     sfx_path = init_sfx_dir(directory)
     typer.secho(f"Initialized custom SFX directory at {sfx_path}", fg=typer.colors.GREEN)
     typer.echo(f"See {sfx_path / 'README.txt'} for required filenames and free CC0 sources.")
